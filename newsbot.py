@@ -7,6 +7,7 @@ lays them out as a newspaper page, saves a PDF, and (optionally) prints it.
 Usage:
     python3 newsbot.py            # make today's edition (prints if config says so)
     python3 newsbot.py --no-print # make the PDF only
+    python3 newsbot.py --check    # validate config.json and test every feed, no edition
 Edit config.json to change topics, feeds, keywords, and the paper's name.
 """
 import concurrent.futures as cf
@@ -14,18 +15,38 @@ import datetime as dt
 import email.utils
 import html
 import json
+import os
 import re
 import subprocess
 import sys
+import time
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 HERE = Path(__file__).resolve().parent
 EDITIONS = HERE / "editions"
 CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 UA = "Mozilla/5.0 (Macintosh) PersonalNewsBot/1.0"
+# shorten_links: is.gd QR codes; timezone: set from config.json in run()
+SETTINGS = {"shorten_links": False, "timezone": dt.datetime.now().astimezone().tzinfo}
+
+
+class ConfigError(ValueError):
+    """A config.json problem the user can fix, reported without a traceback."""
+
+
+def write_json(path, data):
+    """Write JSON atomically: a crash mid-write must not truncate the old file.
+
+    history.json and used.json are what stop yesterday's stories and quotes from
+    coming back, so losing one to a half-written file costs a whole edition.
+    """
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=0, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def log(msg):
@@ -130,7 +151,7 @@ def whole_sentences(text, words):
 
 
 def source_name(url):
-    host = re.sub(r"^(www|feeds|rss)\.", "", urllib.request.urlparse(url).netloc)
+    host = re.sub(r"^(www|feeds|rss)\.", "", urllib.parse.urlparse(url).netloc)
     names = {"theverge.com": "The Verge", "arstechnica.com": "Ars Technica",
              "techcrunch.com": "TechCrunch", "technologyreview.com": "MIT Tech Review",
              "wired.com": "Wired", "bbci.co.uk": "BBC", "npr.org": "NPR",
@@ -151,6 +172,26 @@ def source_name(url):
     return names.get(host, host)
 
 
+def item_link(el, is_atom, feed_url):
+    """Absolute http(s) URL for one feed item.
+
+    Atom (and some RSS) feeds may give a relative href such as /story/1, and RSS
+    items without a <link> can still carry a permalink in <guid>. A story with no
+    usable link is not printable: its QR code would point nowhere.
+    """
+    link = (atom_link(el) if is_atom else child_text(el, "link")).strip()
+    if not link:
+        guid = next((c for c in el if local(c.tag) == "guid"), None)
+        if guid is not None and (guid.text or "").strip() and guid.get("isPermaLink", "true") != "false":
+            link = guid.text.strip()
+    if not link:
+        return ""
+    link = urllib.parse.urljoin(feed_url, link)
+    if urllib.parse.urlsplit(link).scheme not in ("http", "https"):
+        return ""
+    return link
+
+
 def parse_feed(url):
     root = ET.fromstring(fetch(url))
     items = [e for e in root.iter() if local(e.tag) in ("item", "entry")]
@@ -161,7 +202,9 @@ def parse_feed(url):
         if not title:
             continue
         is_atom = local(it.tag) == "entry"
-        link = atom_link(it) if is_atom else child_text(it, "link")
+        link = item_link(it, is_atom, url)
+        if not link:
+            continue
         summary = clean(child_text(it, "description", "summary", "encoded", "content"))
         date = parse_date(child_text(it, "pubdate", "published", "updated", "date"))
         source = source_name(url)
@@ -184,7 +227,11 @@ def load_used():
         u = json.loads(USED.read_text())
     except (OSError, ValueError):
         u = {}
-    return {"quotes": u.get("quotes", []), "tips": u.get("tips", [])}
+    if not isinstance(u, dict):
+        u = {}
+    def strings(value):
+        return [x for x in value if isinstance(x, str)] if isinstance(value, list) else []
+    return {"quotes": strings(u.get("quotes")), "tips": strings(u.get("tips"))}
 
 
 def quote_of_the_day(used):
@@ -312,6 +359,8 @@ def express_entry_today():
         draws.append({"date": s["date"], "itas": m.group(1), "what": what.strip(), "crs": crs and crs.group(1)})
     if not draws:
         return None
+    # Feeds do not guarantee newest-first; without this the "latest draw" could be any of them.
+    draws.sort(key=lambda d: d["date"] or dt.datetime.min.replace(tzinfo=dt.timezone.utc), reverse=True)
     with_crs = next((d for d in draws if d["crs"]), None)
     return {"latest": draws[0], "crs": with_crs}
 
@@ -321,7 +370,7 @@ def save_used(used, quote, tip):
         used["quotes"] = (used["quotes"] + [quote[0]])[-1000:]
     if tip:
         used["tips"] = [t for t in used["tips"] if t != tip["title"]] + [tip["title"]]
-    USED.write_text(json.dumps(used, indent=0, ensure_ascii=False))
+    write_json(USED, used)
 
 
 # ---------- ranking ----------
@@ -337,29 +386,48 @@ def has_kw(text, kw):
 HISTORY = HERE / "history.json"
 
 
-def load_history(days):
+def _history_items():
+    """Previous editions from history.json, skipping records we cannot read.
+
+    One hand-edited or half-written entry used to raise ValueError inside the run
+    and kill the whole paper, which is the opposite of what a dedupe file should do.
+    """
+    try:
+        items = json.loads(HISTORY.read_text())
+    except (OSError, ValueError):
+        return []
+    if not isinstance(items, list):
+        return []
+    out = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        link, title = item.get("link"), item.get("title")
+        try:
+            day = dt.date.fromisoformat(str(item.get("date", "")))
+        except ValueError:
+            continue
+        if not isinstance(link, str) or not isinstance(title, str):
+            continue
+        out.append({"date": day, "link": link, "title": title})
+    return out
+
+
+def load_history(days, today=None):
     """Links and titles of stories printed in the previous `days` days (not today's)."""
-    try:
-        items = json.loads(HISTORY.read_text())
-    except (OSError, ValueError):
-        items = []
-    today = dt.date.today()
-    recent = [i for i in items if 0 < (today - dt.date.fromisoformat(i["date"])).days <= days]
-    return {tidy_url(i["link"]) for i in recent if i.get("link")}, [i["title"] for i in recent]
+    today = today or local_today()
+    recent = [i for i in _history_items() if 0 < (today - i["date"]).days <= days]
+    return {tidy_url(i["link"]) for i in recent if i["link"]}, [i["title"] for i in recent]
 
 
-def save_history(sections, keep_days=30):
+def save_history(sections, keep_days=30, today=None):
     """Remember what was just printed so later editions don't repeat it."""
-    try:
-        items = json.loads(HISTORY.read_text())
-    except (OSError, ValueError):
-        items = []
-    today = dt.date.today()
-    items = [i for i in items if i["date"] != today.isoformat()
-             and (today - dt.date.fromisoformat(i["date"])).days <= keep_days]
-    items += [{"date": today.isoformat(), "link": s["link"], "title": s["title"]}
+    today = today or local_today()
+    items = [i for i in _history_items() if i["date"] != today and (today - i["date"]).days <= keep_days]
+    items += [{"date": today, "link": s["link"], "title": s["title"]}
               for _, stories in sections for s in stories]
-    HISTORY.write_text(json.dumps(items, indent=0, ensure_ascii=False))
+    write_json(HISTORY, [{"date": i["date"].isoformat(), "link": i["link"], "title": i["title"]}
+                         for i in items])
 
 
 def same_story(words, others):
@@ -453,7 +521,8 @@ def pick_stories(cfg, section, stories, seen, history=(set(), []), coverage=lamb
     ranked.sort(key=lambda x: x[0], reverse=True)
 
     chosen, reserve, per_source = [], [], {}
-    limit = section.get("stories", 8)
+    limit = max(1, int(section.get("stories", 8)))
+    cap = max(2, limit // 3)  # per outlet, so one feed cannot fill the whole section
     for _, s in ranked:
         words = norm(s["title"])
         if same_story(words, seen):
@@ -463,7 +532,7 @@ def pick_stories(cfg, section, stories, seen, history=(set(), []), coverage=lamb
         if any(same_story(words, [norm(r["title"])]) for r in reserve):
             continue
         s["words"] = section.get("summary_words", cfg.get("summary_words", 40))
-        if len(chosen) < limit and per_source.get(s["source"], 0) < max(2, limit // 3):
+        if len(chosen) < limit and per_source.get(s["source"], 0) < cap:
             chosen.append(s)  # keep sources varied
             seen.append(words)
             per_source[s["source"]] = per_source.get(s["source"], 0) + 1
@@ -471,6 +540,18 @@ def pick_stories(cfg, section, stories, seen, history=(set(), []), coverage=lamb
             reserve.append(s)  # used only to fill leftover space on the last page
         elif len(chosen) >= limit:
             break
+
+    # A section fed by one or two outlets (the common case) can never reach its `stories`
+    # count under the per-outlet cap: two feeds x 2 stories capped a 5-story section at 4.
+    # Top the section up from its own spares, best first, so the cap only ever reduces
+    # repetition when there are enough outlets to make that choice.
+    if len(chosen) < limit:
+        for s in list(reserve):
+            if len(chosen) >= limit:
+                break
+            reserve.remove(s)
+            chosen.append(s)
+            seen.append(norm(s["title"]))
     return chosen, reserve
 
 
@@ -530,13 +611,21 @@ footer { font-size: 7pt; text-align: center; color: #555; border-top: 1px solid 
 """
 
 SHORT_CACHE = {}
-SETTINGS = {"shorten_links": False}  # set from config.json in main()
+
+
+def local_now():
+    """Wall-clock time in the paper's configured time zone (not the host's)."""
+    return dt.datetime.now(SETTINGS["timezone"])
+
+
+def local_today():
+    return local_now().date()
 
 
 def when(d):
     if not d:
         return ""
-    return d.astimezone().strftime("%-I:%M %p").lower()
+    return d.astimezone(SETTINGS["timezone"]).strftime("%-I:%M %p").lower()
 
 
 def tidy_url(url):
@@ -599,7 +688,7 @@ def section_html(name, stories):
 
 
 def short_date(d):
-    return d.astimezone().strftime("%b %-d") if d else ""
+    return d.astimezone(SETTINGS["timezone"]).strftime("%b %-d") if d else ""
 
 
 def brief_html(commute=None, fx=None, ee=None):
@@ -627,7 +716,7 @@ def brief_html(commute=None, fx=None, ee=None):
     return f"<div class='boxes brief'>{''.join(parts)}</div>" if parts else ""
 
 
-def boxes_html(quote, tip, weather=None, commute=None, fx=None, ee=None):
+def boxes_html(quote=None, tip=None, weather=None, commute=None, fx=None, ee=None):
     parts = []
     if weather:
         rain = f", {weather['rain']}% chance of rain" if weather["rain"] else ""
@@ -645,8 +734,9 @@ def boxes_html(quote, tip, weather=None, commute=None, fx=None, ee=None):
     return top + brief_html(commute, fx, ee)
 
 
-def build_html(cfg, sections, extras=None):
-    today = dt.date.today()
+def build_html(cfg, sections, extras=None, now=None):
+    now = now or local_now()
+    today = now.date()
     lead_sec, lead = None, None
     for name, stories in sections:
         if stories and (lead is None):
@@ -656,7 +746,7 @@ def build_html(cfg, sections, extras=None):
              f"<style>{CSS}</style></head><body>",
              f"<div class='mast'><h1>{html.escape(cfg['paper_name'])}</h1>"
              f"<div class='tag'>{html.escape(cfg.get('tagline', ''))}</div></div>",
-             f"<div class='dateline'><span>No. {edition_no}</span><span>{today:%A, %B %-d, %Y} · {dt.datetime.now():%-I:%M %p}</span>"
+             f"<div class='dateline'><span>No. {edition_no}</span><span>{today:%A, %B %-d, %Y} · {now:%-I:%M %p}</span>"
              f"<span>{sum(len(s) for _, s in sections) + (1 if lead else 0)} stories</span></div>"]
     if lead:
         parts.append(f"<div class='lead'><div class='kicker'>{html.escape(lead_sec)} · Top story</div>"
@@ -742,8 +832,11 @@ def print_pdf(pdf_path, printer, two_sided=True):
         log(f"Sent {pages} page(s) to printer, job {job}")
         return
     cmd = ["lp"] + (["-d", printer] if printer else []) + [str(pdf_path)]  # a CUPS queue (no Docker)
-    r = subprocess.run(cmd, capture_output=True, text=True)
-    log(r.stdout.strip() or r.stderr.strip())
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    out = (r.stdout or "").strip() or (r.stderr or "").strip()
+    if r.returncode != 0:  # lp exited non-zero: the job was NOT queued, so say so
+        raise RuntimeError(f"lp exited {r.returncode}: {out or 'no output'}")
+    log(out)
 
 
 def prune(keep):
@@ -768,8 +861,168 @@ def report_health(cfg, ok, msg):
         log(f"  health check ping failed: {e}")
 
 
+# ---------- configuration ----------
+
+def configured_zone(cfg):
+    """The paper's IANA time zone, so edition times never depend on the host's TZ."""
+    name = cfg.get("timezone") or "UTC"
+    try:
+        return ZoneInfo(str(name))
+    except (ZoneInfoNotFoundError, ValueError):
+        raise ConfigError(f"timezone {name!r} is not a known IANA name (for example Europe/Warsaw)")
+
+
+def _int_setting(cfg, key, low, high, where=""):
+    value = cfg.get(key)
+    if value is None:
+        return
+    ok = (isinstance(value, (int, float)) and not isinstance(value, bool)
+          and float(value).is_integer() and low <= value <= high)
+    if not ok:
+        raise ConfigError(f"{where}{key} must be a whole number from {low} to {high} (got {value!r})")
+
+
+def _hours_setting(cfg, key, where=""):
+    value = cfg.get(key)
+    if value is None:
+        return
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value <= 24 * 30:
+        raise ConfigError(f"{where}{key} must be a number of hours from 1 to 720 (got {value!r})")
+
+
+def _coord(value):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def validate_config(cfg):
+    """Check the settings a run depends on and name the exact field that is wrong."""
+    if not isinstance(cfg, dict):
+        raise ConfigError("config.json must contain a JSON object")
+    if not str(cfg.get("paper_name") or "").strip():
+        raise ConfigError("paper_name is missing or empty")
+    configured_zone(cfg)
+    for key in ("print", "two_sided"):
+        if key in cfg and not isinstance(cfg[key], bool):
+            raise ConfigError(f"{key} must be true or false (got {cfg[key]!r})")
+    _hours_setting(cfg, "max_age_hours")
+    _int_setting(cfg, "summary_words", 5, 300)
+    _int_setting(cfg, "keep_editions", 0, 3650)
+    _int_setting(cfg, "no_repeat_days", 0, 365)
+
+    sections = cfg.get("sections")
+    if not isinstance(sections, list) or not sections:
+        raise ConfigError("sections must be a non-empty list of section objects")
+    for i, sec in enumerate(sections):
+        where = f"sections[{i}]"
+        if not isinstance(sec, dict):
+            raise ConfigError(f"{where} must be an object")
+        if not str(sec.get("name") or "").strip():
+            raise ConfigError(f"{where}.name is missing or empty")
+        feeds = sec.get("feeds")
+        if not isinstance(feeds, list) or not feeds:
+            raise ConfigError(f"{where}.feeds must be a non-empty list of RSS/Atom URLs")
+        for j, feed in enumerate(feeds):
+            if not isinstance(feed, str) or urllib.parse.urlsplit(feed).scheme not in ("http", "https"):
+                raise ConfigError(f"{where}.feeds[{j}] is not an http(s) URL: {feed!r}")
+        _int_setting(sec, "stories", 1, 20, where + ".")
+        _hours_setting(sec, "max_age_hours", where + ".")
+        _int_setting(sec, "summary_words", 5, 300, where + ".")
+
+    weather = cfg.get("weather")
+    if weather:
+        if not isinstance(weather, dict):
+            raise ConfigError("weather must be an object with lat and lon")
+        for key, low, high in (("lat", -90, 90), ("lon", -180, 180)):
+            value = _coord(weather.get(key))
+            if value is None or not low <= value <= high:
+                raise ConfigError(f"weather.{key} must be a number from {low} to {high} (got {weather.get(key)!r})")
+
+    fx = cfg.get("exchange_rate")
+    if fx:
+        if not isinstance(fx, dict):
+            raise ConfigError("exchange_rate must be an object with from and to")
+        for key in ("from", "to"):
+            code = fx.get(key)
+            if not isinstance(code, str) or len(code) != 3 or not code.isalpha():
+                raise ConfigError(f"exchange_rate.{key} must be a three-letter currency code (got {code!r})")
+
+    commute = cfg.get("commute")
+    if commute:
+        if not isinstance(commute, dict):
+            raise ConfigError("commute must be an object with from_coords and to_coords")
+        for key in ("from_coords", "to_coords"):
+            pair = commute.get(key)
+            lat, lon = None, None
+            if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                lat, lon = _coord(pair[0]), _coord(pair[1])
+            if lat is None or lon is None or not (-90 <= lat <= 90 and -180 <= lon <= 180):
+                raise ConfigError(f"commute.{key} must be [lat, lon] (got {pair!r})")
+
+    url = cfg.get("healthcheck_url")
+    if url and urllib.parse.urlsplit(str(url)).scheme not in ("http", "https"):
+        raise ConfigError("healthcheck_url must be an http(s) URL")
+    return cfg
+
+
+def load_config():
+    path = HERE / "config.json"
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        raise ConfigError("no config.json yet: run ./setup.sh (or copy config.example.json)")
+    except OSError as e:
+        raise ConfigError(f"could not read config.json: {e}")
+    try:
+        cfg = json.loads(text)
+    except ValueError as e:
+        raise ConfigError(f"config.json is not valid JSON: {e}")
+    return validate_config(cfg)
+
+
+def check(cfg):
+    """`--check`: validate config.json and fetch every feed, without making an edition."""
+    feeds = [(sec["name"], url) for sec in cfg["sections"] for url in sec["feeds"]]
+    print(f"{cfg['paper_name']}: {len(cfg['sections'])} sections, {len(feeds)} feeds, time zone {configured_zone(cfg)}")
+    working = 0
+    for name, url in feeds:
+        started = time.monotonic()
+        try:
+            items = parse_feed(url)
+        except Exception as e:  # a broken feed is exactly what this check exists to report
+            print(f"  FAIL  {name:22.22s} {type(e).__name__}: {e}\n        {url}")
+            continue
+        took = time.monotonic() - started
+        if not items:
+            print(f"  EMPTY {name:22.22s} answered but had no stories\n        {url}")
+            continue
+        working += 1
+        newest = max((s["date"] for s in items if s["date"]), default=None)
+        age = ""
+        if newest:
+            hours = max(0, int((dt.datetime.now(dt.timezone.utc) - newest).total_seconds() // 3600))
+            age = f", newest {hours}h old"
+        print(f"  ok    {name:22.22s} {len(items):3d} stories in {took:4.1f}s{age}\n        {url}")
+    print(f"{working}/{len(feeds)} feeds returned stories")
+    return 0 if working else 1
+
+
 def main():
-    cfg = json.loads((HERE / "config.json").read_text())
+    try:
+        cfg = load_config()
+    except ConfigError as e:
+        print(f"Configuration problem: {e}", file=sys.stderr)
+        return 78  # EX_CONFIG
+    args = sys.argv[1:]
+    unknown = [a for a in args if a not in ("--no-print", "--check")]
+    if unknown:
+        print(__doc__)
+        print(f"Unknown option(s): {' '.join(unknown)}. Nothing was made or printed.")
+        return 64
+    if "--check" in args:
+        return check(cfg)
     try:
         code, msg = run(cfg)
     except Exception as e:
@@ -782,19 +1035,21 @@ def main():
 
 
 def run(cfg):
+    cfg = validate_config(cfg)
     unknown = [a for a in sys.argv[1:] if a != "--no-print"]
     if unknown:
         print(__doc__)
         print(f"Unknown option(s): {' '.join(unknown)}. Nothing was made or printed.")
         return 64, ""
     SETTINGS["shorten_links"] = bool(cfg.get("shorten_links", False))
+    SETTINGS["timezone"] = configured_zone(cfg)
     EDITIONS.mkdir(exist_ok=True)
     cache_file = HERE / "shortlinks.json"
     try:
         SHORT_CACHE.update(json.loads(cache_file.read_text()))
     except (OSError, ValueError):
         pass
-    days = cfg.get("no_repeat_days", 1)
+    days = int(cfg.get("no_repeat_days", 1))
     history = load_history(days)
     log(f"Gathering {sum(len(s['feeds']) for s in cfg['sections'])} feeds…")
     feeds = fetch_all(cfg["sections"])
@@ -814,7 +1069,7 @@ def run(cfg):
 
     printed = sections
     real_run = "--no-print" not in sys.argv
-    stamp = f"{dt.date.today():%Y-%m-%d}" if real_run else "preview"  # tests never overwrite the real edition
+    stamp = f"{local_today():%Y-%m-%d}" if real_run else "preview"  # tests never overwrite the real edition
     html_path, pdf_path = EDITIONS / f"{stamp}.html", EDITIONS / f"{stamp}.pdf"
     used = load_used()
     kinds = cfg.get("tip_kinds", ["tech", "life"])

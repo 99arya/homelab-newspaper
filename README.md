@@ -52,6 +52,7 @@ It will ask about your sections, city and printer, then install everything.
 ```bash
 ./run.sh              # make today's paper and print it
 ./run.sh --no-print   # preview only: editions/preview.pdf
+./run.sh --check      # validate config.json and test every feed, no edition
 systemctl --user list-timers homelab-newspaper.timer   # when it runs next
 journalctl --user -u homelab-newspaper -n 30           # logs from the last run
 ```
@@ -73,7 +74,7 @@ Everything lives in `config.json`, which the wizard writes. You can edit it dire
 | `healthcheck_url` | Pinged after each run: up with a story count, down with the reason |
 | `two_sided` | Double-sided printing (the paper fills the back of the last sheet) |
 | `max_age_hours`, `summary_words`, `keep_editions` | Freshness, summary length, and how many daily PDFs to keep |
-| `print_time`, `timezone` | Re-run `./setup.sh` after changing these, so the timer is updated |
+| `print_time`, `timezone` | The IANA time zone (for example `America/Toronto`) sets the edition date and every story time, even if the host runs in UTC. Re-run `./setup.sh` after changing either, so the timer is updated |
 
 Want a section that isn't in the list? Add any RSS feed to a section in `config.json`. Many sites have one at `/feed`, `/rss` or `/rss.xml`. Avoid Google News feeds: their links are very long, so their QR codes come out huge.
 
@@ -87,7 +88,8 @@ To add your own tips, edit `tips.json`.
 
 - **Printer not found during setup**: type its address instead, for example `ipp://192.168.1.50/ipp/print`. Check that it's on and on the same network. You can test it with `python3 ipp.py info ipp://<address>/ipp/print`.
 - **Nothing printed at the scheduled time**: check `journalctl --user -u homelab-newspaper`. If it only runs while you're logged in, run `sudo loginctl enable-linger $USER` once.
-- **A feed fails** (timeouts, 429 or 404 errors): one broken feed never stops the paper; it's skipped and logged. Replace it in `config.json` if it keeps failing.
+- **A feed fails** (timeouts, 429 or 404 errors): one broken feed never stops the paper; it's skipped and logged. Run `./run.sh --check` to see every feed's status, story count and age, then replace the broken one in `config.json`.
+- **A setting in `config.json` looks wrong** (a missing name, a bad URL, `stories: 0`, an unknown time zone): the run stops with `Configuration problem: ...` naming the field, and exits 78 instead of printing a half-empty paper.
 
 ## License
 
